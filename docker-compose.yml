@@ -1,0 +1,35 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: sme
+      POSTGRES_USER: sme
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sme-local-dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sme -d sme"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SME_DATABASE_URL: postgres://sme:${POSTGRES_PASSWORD:-sme-local-dev}@db:5432/sme?sslmode=disable
+      SME_API_TOKEN: ${SME_API_TOKEN:-local-dev-token-change-me}
+      SME_LISTEN_ADDR: :8080
+      SME_LLM_API_KEY: ${SME_LLM_API_KEY:-}
+      SME_LLM_BASE_URL: ${SME_LLM_BASE_URL:-https://gcli.ggchan.dev/v1}
+      SME_LLM_MODEL: ${SME_LLM_MODEL:-pg-gemini-3.5-flash-lite}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      SILICONFLOW_BASE_URL: ${SILICONFLOW_BASE_URL:-https://api.siliconflow.cn/v1}
+      SILICONFLOW_EMBEDDING_MODEL: ${SILICONFLOW_EMBEDDING_MODEL:-BAAI/bge-m3}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./logs:/app/logs
+volumes:
+  postgres_data:

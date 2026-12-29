@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Story Memory Engine</title>
+  <link rel="stylesheet" href="/style.css?v=storyviews3">
+  <link rel="stylesheet" href="/workspace.css?v=storythread1">
+</head>
+<body>
+  <div class="shell">
+    <aside>
+      <div class="brand"><div class="mark">S</div><div><strong>Story Memory</strong><small>ENGINE · LOCAL CONSOLE</small></div></div>
+      <div class="side-label">工作空间</div>
+      <div id="workspaceList" class="tree"></div>
+      <button class="new" id="newWorkspace">＋ 新建工作空间</button>
+      <div class="side-bottom">分层共享 · Thread 隔离</div>
+    </aside>
+    <main>
+      <header>
+        <div><div class="eyebrow">STORY MEMORY ENGINE / V0.3</div><h1 id="heading">记忆工作台</h1><div id="breadcrumbs" class="crumbs">选择一个剧情线程开始</div></div>
+        <div class="header-right"><span class="secure"><i></i>作用域隔离已启用</span><button class="token-button" id="tokenButton">设置 API Token</button></div>
+      </header>
+      <section id="pathBar" class="path-bar" aria-label="剧情路径选择">
+        <label><span>故事</span><select id="storySelect"></select></label>
+        <label><span>线程</span><select id="threadSelect"></select></label>
+        <div class="path-actions"><button id="pathNewStory" class="secondary">＋ 故事</button><button id="pathNewThread" class="secondary">＋ 线程</button><select id="deleteLevel" aria-label="选择删除层级"><option value="thread">删除当前线程</option><option value="story">删除当前故事</option></select><button id="deleteEntity" class="danger-button">删除</button></div>
+      </section>
+      <div id="empty" class="empty"><div class="empty-mark">◎</div><h2>建立你的故事空间</h2><p>创建工作空间、故事、剧情分支和线程。线程记忆默认私有，审核通过后才会晋升共享。</p><button class="primary" id="emptyCreate">创建工作空间</button></div>
+      <section id="workspace" class="workspace hidden">
+        <nav class="tabs" aria-label="故事图谱">
+          <button class="tab active" data-tab="network">关系网 <span class="count" id="networkCount">0</span></button>
+          <button class="tab" data-tab="plot">剧情线 <span class="count" id="plotCount">0</span></button>
+          <button class="tab" data-tab="suspense">悬念 <span class="count" id="suspenseCount">0</span></button>
+        </nav>
+        <div id="memoriesPanel">
+          <div class="toolbar">
+            <div class="search"><span>⌕</span><input id="search" placeholder="搜索当前剧情空间可见的记忆"></div>
+            <button id="reviewPromotions" class="secondary">晋升审核 <span id="pendingCount" class="count">0</span></button>
+            <button id="newRelationship" class="secondary hidden">＋ 记录人物关系</button>
+            <button class="primary" id="addMemory">＋ 记录记忆</button>
+          </div>
+          <div id="peopleTools" class="people-tools">
+            <div class="section-heading"><div><div class="eyebrow">STORY GRAPH / CAST</div><h2>人物关系网</h2></div><div class="graph-legend"><span><i class="legend-person"></i>人物</span><span><i class="legend-link"></i>关系</span><span>拖动调整 · 单击查看人物卡片</span></div></div>
+          </div>
+          <div id="relationGraph" class="relation-graph hidden"></div>
+          <div id="plotTimeline" class="plot-timeline hidden"></div>
+          <div id="memoryList" class="memory-list"></div>
+        </div>
+        <div id="promotionsPanel" class="hidden"><div id="promotionList" class="memory-list"></div></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="createDialog"><form method="dialog" id="createForm"><div class="dialog-head"><div><div class="eyebrow">NEW SPACE</div><h2 id="dialogTitle">新建工作空间</h2></div><button id="closeCreate" class="close" type="button" aria-label="关闭">×</button></div><label id="parentLabel" class="hidden">所属上级<select id="parentSelect"></select></label><label>名称<input id="entityName" required maxlength="160" placeholder="例如：雾都纪事"></label><label>简介<textarea id="entityDescription" rows="3" placeholder="可选"></textarea></label><div class="dialog-actions"><button id="cancelCreate" type="button" class="secondary">取消</button><button id="submitEntity" value="default" class="primary">创建</button></div></form></dialog>
+  <dialog id="memoryDialog"><form method="dialog" id="memoryForm"><div class="dialog-head"><div><div class="eyebrow">CAPTURE MEMORY</div><h2>记录故事记忆</h2></div><button id="closeMemory" class="close" type="button" aria-label="关闭">×</button></div><label>记忆类型<select id="memoryKind"><option value="event">历史事件</option><option value="character">人物档案</option><option value="state">人物状态</option><option value="relationship">人物关系</option><option value="world">世界观</option><option value="plot">剧情进度</option><option value="rule">创作规则</option><option value="note">通用笔记</option><option value="checkpoint">剧情检查点</option></select></label><label id="storyViewLabel" class="hidden">故事图谱分区<select id="storyView"><option value="auto">自动归类</option><option value="plot">剧情线</option><option value="foreshadow">伏笔</option><option value="secret">秘密</option></select></label><div id="relationshipFields" class="relationship-fields hidden"><label>关系起点<input id="relationFrom" placeholder="例如：沈月"></label><label>关系终点<input id="relationTo" placeholder="例如：林舟"></label><label>关系描述<input id="relationLabel" placeholder="例如：交付铜钥匙"></label></div><label>标题<input id="memoryTitle" placeholder="简短描述"></label><label>内容<textarea id="memoryContent" rows="5" required placeholder="写下需要长期保存的故事信息"></textarea></label><label>可见范围<select id="memoryScope"><option value="THREAD">当前线程（私有）</option><option value="BRANCH">当前分支（共享）</option><option value="STORY">整个故事（共享）</option><option value="WORKSPACE">整个工作空间</option></select></label><div class="dialog-actions"><button id="cancelMemory" type="button" class="secondary">取消</button><button id="saveMemory" value="default" class="primary">保存记忆</button></div></form></dialog>
+  <dialog id="tokenDialog"><form method="dialog"><div class="dialog-head"><div><div class="eyebrow">CONNECTION</div><h2>API Token</h2></div><button class="close" value="cancel">×</button></div><p class="hint">Token 仅保存在此浏览器本地，用于访问 SME API。</p><label>Bearer Token<input id="tokenInput" type="password" autocomplete="off" placeholder="默认 Compose token：local-dev-token-change-me"></label><div class="dialog-actions"><button class="secondary" value="cancel">取消</button><button class="primary" id="saveToken" value="default">保存</button></div></form></dialog>
+  <div id="toast" class="toast"></div>
+  <script src="/app.js?v=storythread1"></script>
+</body>
+</html>
