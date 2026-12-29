@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,15 +26,23 @@ import (
 )
 
 type Server struct {
-	db             *sql.DB
-	token          string
-	mux            *http.ServeMux
-	llmAPIKey      string
-	llmBaseURL     string
-	llmModel       string
-	siliconFlowKey string
-	siliconFlowURL string
-	embeddingModel string
+	db       *sql.DB
+	token    string
+	mux      *http.ServeMux
+	configMu sync.RWMutex
+	settings modelSettings
+}
+
+type providerSettings struct {
+	Provider string `json:"provider"`
+	BaseURL  string `json:"base_url"`
+	Model    string `json:"model"`
+	APIKey   string `json:"api_key"`
+}
+
+type modelSettings struct {
+	LLM       providerSettings `json:"llm"`
+	Embedding providerSettings `json:"embedding"`
 }
 
 func OpenDB(ctx context.Context, dsn string) (*sql.DB, error) {
@@ -83,10 +92,46 @@ func NewServer(db *sql.DB, token string) *Server {
 	if embeddingModel == "" {
 		embeddingModel = "BAAI/bge-m3"
 	}
-	s := &Server{db: db, token: token, mux: http.NewServeMux(), llmAPIKey: firstEnv("SME_LLM_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY"), llmBaseURL: baseURL, llmModel: model, siliconFlowKey: os.Getenv("SILICONFLOW_API_KEY"), siliconFlowURL: embeddingURL, embeddingModel: embeddingModel}
-	log.Printf("event=model_config llm_base_url=%q llm_model=%q llm_key_configured=%t embedding_base_url=%q embedding_model=%q embedding_key_configured=%t", baseURL, model, strings.TrimSpace(s.llmAPIKey) != "", embeddingURL, embeddingModel, strings.TrimSpace(s.siliconFlowKey) != "")
+	s := &Server{db: db, token: token, mux: http.NewServeMux(), settings: modelSettings{
+		LLM:       providerSettings{Provider: providerFromURL(baseURL), BaseURL: baseURL, Model: model, APIKey: firstEnv("SME_LLM_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY")},
+		Embedding: providerSettings{Provider: providerFromURL(embeddingURL), BaseURL: embeddingURL, Model: embeddingModel, APIKey: os.Getenv("SILICONFLOW_API_KEY")},
+	}}
+	var persisted []byte
+	if err := db.QueryRow(`SELECT settings FROM app_settings WHERE id=1`).Scan(&persisted); err == nil {
+		var stored modelSettings
+		if json.Unmarshal(persisted, &stored) == nil {
+			if stored.LLM.Provider != "" {
+				s.settings.LLM = stored.LLM
+			}
+			if stored.Embedding.Provider != "" {
+				s.settings.Embedding = stored.Embedding
+			}
+		}
+	}
+	log.Printf("event=model_config llm_base_url=%q llm_model=%q llm_key_configured=%t embedding_base_url=%q embedding_model=%q embedding_key_configured=%t", s.settings.LLM.BaseURL, s.settings.LLM.Model, strings.TrimSpace(s.settings.LLM.APIKey) != "", s.settings.Embedding.BaseURL, s.settings.Embedding.Model, strings.TrimSpace(s.settings.Embedding.APIKey) != "")
 	s.routes()
 	return s
+}
+
+func providerFromURL(base string) string {
+	switch {
+	case strings.Contains(base, "api.deepseek.com"):
+		return "deepseek"
+	case strings.Contains(base, "api.siliconflow.cn"):
+		return "siliconflow"
+	case strings.Contains(base, "gcli.ggchan.dev"):
+		return "gcli"
+	case strings.Contains(base, "api.openai.com"):
+		return "openai"
+	default:
+		return "custom"
+	}
+}
+
+func (s *Server) modelSettingsSnapshot() modelSettings {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.settings
 }
 
 func firstEnv(keys ...string) string {
@@ -138,6 +183,10 @@ func (s *Server) routes() {
 		write(w, 200, map[string]any{"status": "ok", "service": "story-memory-engine", "version": "0.2.0"})
 	})
 	s.mux.HandleFunc("GET /api/workspaces", s.listWorkspaces)
+	s.mux.HandleFunc("GET /api/settings", s.getSettings)
+	s.mux.HandleFunc("PUT /api/settings", s.saveSettings)
+	s.mux.HandleFunc("POST /api/settings/models", s.probeModels)
+	s.mux.HandleFunc("POST /api/settings/test", s.testProvider)
 	s.mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	s.mux.HandleFunc("DELETE /api/workspaces/{id}", s.deleteWorkspace)
 	s.mux.HandleFunc("GET /api/workspaces/{id}/stories", s.listStories)
@@ -180,11 +229,243 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+func safeSettings(settings modelSettings) map[string]any {
+	return map[string]any{
+		"llm":       map[string]any{"provider": settings.LLM.Provider, "base_url": settings.LLM.BaseURL, "model": settings.LLM.Model, "key_configured": strings.TrimSpace(settings.LLM.APIKey) != ""},
+		"embedding": map[string]any{"provider": settings.Embedding.Provider, "base_url": settings.Embedding.BaseURL, "model": settings.Embedding.Model, "key_configured": strings.TrimSpace(settings.Embedding.APIKey) != ""},
+	}
+}
+
+func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	write(w, http.StatusOK, safeSettings(s.modelSettingsSnapshot()))
+}
+
+func validateProviderSettings(cfg providerSettings) error {
+	parsed, err := url.Parse(strings.TrimSpace(cfg.BaseURL))
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return errors.New("API Base URL 必须是有效的 http 或 https 地址")
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		return errors.New("请填写或探测选择一个模型")
+	}
+	return nil
+}
+
+func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		LLM               providerSettings `json:"llm"`
+		Embedding         providerSettings `json:"embedding"`
+		ClearLLMKey       bool             `json:"clear_llm_key"`
+		ClearEmbeddingKey bool             `json:"clear_embedding_key"`
+	}
+	if err := decode(r, &request); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	incoming := modelSettings{LLM: request.LLM, Embedding: request.Embedding}
+	current := s.modelSettingsSnapshot()
+	if request.ClearLLMKey && strings.TrimSpace(incoming.LLM.APIKey) == "" {
+		incoming.LLM.APIKey = ""
+	} else if strings.TrimSpace(incoming.LLM.APIKey) == "" {
+		incoming.LLM.APIKey = current.LLM.APIKey
+	}
+	if request.ClearEmbeddingKey && strings.TrimSpace(incoming.Embedding.APIKey) == "" {
+		incoming.Embedding.APIKey = ""
+	} else if strings.TrimSpace(incoming.Embedding.APIKey) == "" {
+		incoming.Embedding.APIKey = current.Embedding.APIKey
+	}
+	incoming.LLM.BaseURL = strings.TrimRight(strings.TrimSpace(incoming.LLM.BaseURL), "/")
+	incoming.Embedding.BaseURL = strings.TrimRight(strings.TrimSpace(incoming.Embedding.BaseURL), "/")
+	incoming.LLM.Model = strings.TrimSpace(incoming.LLM.Model)
+	incoming.Embedding.Model = strings.TrimSpace(incoming.Embedding.Model)
+	if err := validateProviderSettings(incoming.LLM); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "LLM：" + err.Error()})
+		return
+	}
+	if err := validateProviderSettings(incoming.Embedding); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "Embedding：" + err.Error()})
+		return
+	}
+	if incoming.LLM.Provider == "" {
+		incoming.LLM.Provider = providerFromURL(incoming.LLM.BaseURL)
+	}
+	if incoming.Embedding.Provider == "" {
+		incoming.Embedding.Provider = providerFromURL(incoming.Embedding.BaseURL)
+	}
+	encoded, err := json.Marshal(incoming)
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": "无法编码模型配置"})
+		return
+	}
+	if _, err = s.db.ExecContext(r.Context(), `INSERT INTO app_settings(id,settings,updated_at) VALUES(1,$1::jsonb,now()) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings,updated_at=now()`, string(encoded)); err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": "保存配置失败"})
+		return
+	}
+	s.configMu.Lock()
+	s.settings = incoming
+	s.configMu.Unlock()
+	log.Printf("event=model_config_saved llm_provider=%q llm_model=%q llm_key_configured=%t embedding_provider=%q embedding_model=%q embedding_key_configured=%t", incoming.LLM.Provider, incoming.LLM.Model, incoming.LLM.APIKey != "", incoming.Embedding.Provider, incoming.Embedding.Model, incoming.Embedding.APIKey != "")
+	write(w, http.StatusOK, safeSettings(incoming))
+}
+
+type providerActionRequest struct {
+	Service string           `json:"service"`
+	Config  providerSettings `json:"config"`
+}
+
+func providerEndpoint(base, suffix string) string {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if strings.HasSuffix(base, suffix) {
+		return base
+	}
+	return base + suffix
+}
+
+func (s *Server) probeModels(w http.ResponseWriter, r *http.Request) {
+	var in providerActionRequest
+	if err := decode(r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if in.Service != "llm" && in.Service != "embedding" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "service 必须是 llm 或 embedding"})
+		return
+	}
+	if _, err := url.ParseRequestURI(in.Config.BaseURL); err != nil || strings.TrimSpace(in.Config.BaseURL) == "" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "请填写有效的 API Base URL"})
+		return
+	}
+	if strings.TrimSpace(in.Config.APIKey) == "" {
+		current := s.modelSettingsSnapshot()
+		if in.Service == "llm" {
+			in.Config.APIKey = current.LLM.APIKey
+		} else {
+			in.Config.APIKey = current.Embedding.APIKey
+		}
+	}
+	if strings.TrimSpace(in.Config.APIKey) == "" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "请填写 API Key"})
+		return
+	}
+	endpoint := providerEndpoint(in.Config.BaseURL, "/models")
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "无法创建模型列表请求"})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+in.Config.APIKey)
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "连接供应商失败：" + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		write(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("供应商返回 HTTP %d，检查 Base URL 和 API Key", resp.StatusCode)})
+		return
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "模型列表响应无法解析"})
+		return
+	}
+	models := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		if item.ID != "" {
+			models = append(models, item.ID)
+		}
+	}
+	sort.Strings(models)
+	log.Printf("event=model_probe service=%q models=%d", in.Service, len(models))
+	write(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (s *Server) testProvider(w http.ResponseWriter, r *http.Request) {
+	var in providerActionRequest
+	if err := decode(r, &in); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := validateProviderSettings(in.Config); err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(in.Config.APIKey) == "" {
+		current := s.modelSettingsSnapshot()
+		if in.Service == "llm" {
+			in.Config.APIKey = current.LLM.APIKey
+		} else if in.Service == "embedding" {
+			in.Config.APIKey = current.Embedding.APIKey
+		} else {
+			write(w, http.StatusBadRequest, map[string]string{"error": "service 必须是 llm 或 embedding"})
+			return
+		}
+	}
+	if strings.TrimSpace(in.Config.APIKey) == "" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "请填写 API Key"})
+		return
+	}
+	var endpoint string
+	var body any
+	if in.Service == "llm" {
+		endpoint = providerEndpoint(in.Config.BaseURL, "/chat/completions")
+		body = map[string]any{"model": in.Config.Model, "messages": []map[string]string{{"role": "user", "content": "Reply with OK."}}, "max_tokens": 8, "temperature": 0}
+	} else if in.Service == "embedding" {
+		endpoint = providerEndpoint(in.Config.BaseURL, "/embeddings")
+		body = map[string]any{"model": in.Config.Model, "input": []string{"Story Memory Engine connection test"}, "encoding_format": "float"}
+	} else {
+		write(w, http.StatusBadRequest, map[string]string{"error": "service 必须是 llm 或 embedding"})
+		return
+	}
+	encoded, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"error": "无法创建连通性测试请求"})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+in.Config.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 35 * time.Second}).Do(req)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "连接供应商失败：" + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		write(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("供应商返回 HTTP %d，请检查模型和 API Key", resp.StatusCode)})
+		return
+	}
+	if in.Service == "embedding" {
+		var payload struct {
+			Data []struct {
+				Vector []float64 `json:"embedding"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil || len(payload.Data) == 0 {
+			write(w, http.StatusBadGateway, map[string]string{"error": "Embedding 响应格式无效"})
+			return
+		}
+		dimensions := len(payload.Data[0].Vector)
+		if dimensions != 1024 {
+			write(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("模型返回 %d 维向量，当前数据库要求 1024 维", dimensions), "dimensions": dimensions})
+			return
+		}
+		write(w, http.StatusOK, map[string]any{"ok": true, "message": fmt.Sprintf("连接成功，向量维度 %d", dimensions), "dimensions": dimensions})
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"ok": true, "message": "LLM 连接成功"})
+}
+
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Session-Id")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(204)
 			return
@@ -1331,8 +1612,9 @@ func normalizeConfidence(value any) string {
 }
 
 func (s *Server) embedTexts(ctx context.Context, texts []string) ([][]float64, error) {
-	if strings.TrimSpace(s.siliconFlowKey) == "" {
-		return nil, errors.New("SiliconFlow embedding is not configured")
+	cfg := s.modelSettingsSnapshot().Embedding
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return nil, errors.New("Embedding provider is not configured")
 	}
 	if len(texts) == 0 {
 		return [][]float64{}, nil
@@ -1342,19 +1624,16 @@ func (s *Server) embedTexts(ctx context.Context, texts []string) ([][]float64, e
 			texts[i] = texts[i][:8000]
 		}
 	}
-	body, err := json.Marshal(map[string]any{"model": s.embeddingModel, "input": texts, "encoding_format": "float"})
+	body, err := json.Marshal(map[string]any{"model": cfg.Model, "input": texts, "encoding_format": "float"})
 	if err != nil {
 		return nil, err
 	}
-	endpoint := s.siliconFlowURL
-	if !strings.HasSuffix(endpoint, "/embeddings") {
-		endpoint += "/embeddings"
-	}
+	endpoint := providerEndpoint(cfg.BaseURL, "/embeddings")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create SiliconFlow request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+s.siliconFlowKey)
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 25 * time.Second}
 	resp, err := client.Do(req)
@@ -1380,7 +1659,7 @@ func (s *Server) embedTexts(ctx context.Context, texts []string) ([][]float64, e
 	out := make([][]float64, len(texts))
 	for _, item := range response.Data {
 		if item.Index < 0 || item.Index >= len(out) || len(item.Vector) != 1024 {
-			return nil, fmt.Errorf("SiliconFlow returned an unexpected embedding shape (model %s, expected 1024 dimensions)", s.embeddingModel)
+			return nil, fmt.Errorf("embedding provider returned an unexpected shape (model %s, expected 1024 dimensions)", cfg.Model)
 		}
 		out[item.Index] = item.Vector
 	}
@@ -1405,7 +1684,8 @@ func (s *Server) extractCandidates(ctx context.Context, source string) ([]extrac
 }
 
 func (s *Server) extractCandidatesDepth(ctx context.Context, source string, depth int) ([]extractionCandidate, error) {
-	if strings.TrimSpace(s.llmAPIKey) == "" {
+	cfg := s.modelSettingsSnapshot().LLM
+	if strings.TrimSpace(cfg.APIKey) == "" {
 		body := strings.TrimSpace(source)
 		if len(body) > 500 {
 			body = body[:500] + "…"
@@ -1413,20 +1693,17 @@ func (s *Server) extractCandidatesDepth(ctx context.Context, source string, dept
 		return []extractionCandidate{{Kind: "note", Title: "提取候选", Content: body, Confidence: "proposed"}}, nil
 	}
 	const systemPrompt = `你是故事记忆整理器。只提取原文明确表达的事实，不补写、不猜测。按关系网、剧情线、伏笔、秘密四类分别审阅原文，不能因某一类信息多而省略其他类别。kind 只能是 world、character、state、relationship、event、plot、rule、note、checkpoint。每项必须包含 kind、title、content、confidence、data；confidence 为 observed、inferred、proposed 之一。人物 title 只写人物姓名，data.name 写同一姓名；多人不可合并到一条人物记录。关系必须写 data.from、data.to、data.label，端点用人物姓名。剧情线：将原文已经发生的重大事件依时间顺序拆成独立记忆，保留因果、转折、人物行动和结果，不要把整段剧情压成少数概述；data.story_view 必须是 plot。伏笔：逐项查找尚未解释、尚未兑现或等待后文回收的承诺、疑问、异常细节、物件和预示；找到时写 kind=note，data.story_view=foreshadow，并保留线索及待回收点。秘密：逐项查找原文明确提到、但被隐瞒或并非所有人物知情的身份、动机、计划、事实；找到时写 kind=note，data.story_view=secret，并尽可能填写原文明示的 data.knows 与 data.does_not_know 人物数组。伏笔与秘密不得混为一类。若原文没有某类内容，该类可以没有记录，严禁虚构。关系网类型无需 story_view。伏笔与秘密的 title 必须简短、有悬念感，优先用疑问或反常细节激发猜测；伏笔标题突出待解问题，秘密标题暗示信息差但不直接揭晓答案。标题只能重组原文线索，不得虚构、夸大或泄露秘密答案。人物标题仍只写姓名，关系和事件标题保持事实清楚。每条 content 最多 220 字，最多输出 60 条。只返回一个完整 JSON 对象，顶层必须为 memories 数组；每条含 kind、title、content、confidence、data。示例：{"memories":[{"kind":"character","title":"甲","content":"甲是乙的同事。","confidence":"observed","data":{"name":"甲"}},{"kind":"event","title":"甲收到匿名信","content":"甲在宴会后收到一封没有署名的信，信中提到旧案。","confidence":"observed","data":{"story_view":"plot"}},{"kind":"note","title":"匿名信的来历待查","content":"匿名信提到旧案，但寄件人和旧案关联尚未揭晓。","confidence":"observed","data":{"story_view":"foreshadow"}},{"kind":"note","title":"甲隐瞒旧案","content":"甲知道旧案细节，却没有告诉乙。","confidence":"observed","data":{"story_view":"secret","knows":["甲"],"does_not_know":["乙"]}}]}`
-	requestBody := map[string]any{"model": s.llmModel, "messages": []map[string]string{{"role": "system", "content": systemPrompt}, {"role": "user", "content": "请先分别盘点四类，再输出合并后的记忆：1) 人物及关系；2) 已发生剧情事件；3) 尚待回收的伏笔；4) 人物间的信息差与秘密。输出前核对每条剧情事件是否误当成人物关系，核对每条线索是否明确标为 foreshadow 或 secret。原文没有的类别留空，不虚构。\n\n" + source}}, "response_format": map[string]string{"type": "json_object"}, "temperature": 0.1, "max_tokens": 8192}
+	requestBody := map[string]any{"model": cfg.Model, "messages": []map[string]string{{"role": "system", "content": systemPrompt}, {"role": "user", "content": "请先分别盘点四类，再输出合并后的记忆：1) 人物及关系；2) 已发生剧情事件；3) 尚待回收的伏笔；4) 人物间的信息差与秘密。输出前核对每条剧情事件是否误当成人物关系，核对每条线索是否明确标为 foreshadow 或 secret。原文没有的类别留空，不虚构。\n\n" + source}}, "response_format": map[string]string{"type": "json_object"}, "temperature": 0.1, "max_tokens": 8192}
 	encoded, err := json.Marshal(requestBody)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := s.llmBaseURL
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
-		endpoint += "/chat/completions"
-	}
+	endpoint := providerEndpoint(cfg.BaseURL, "/chat/completions")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return nil, fmt.Errorf("create LLM request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+s.llmAPIKey)
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 25 * time.Second}
 	resp, err := client.Do(req)

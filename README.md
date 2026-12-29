@@ -8,6 +8,7 @@ Story Memory Engine（SME）是面向长篇故事创作的记忆服务。它将�
 - 由 SME 服务端调用 OpenAI 兼容 LLM 抽取记忆，并通过 SiliconFlow Embeddings 生成向量。客户端只需提交上下文。
 - 使用 PostgreSQL 全文检索和 pgvector 语义相似度进行混合召回，并扩展人物关系。
 - 管理台提供人物关系网、剧情线和「悬念」视图。悬念合并展示伏笔与秘密，并保留各自类型；秘密支持模糊显示。
+- 管理台「模型设置」页可配置 LLM 与 Embedding 供应商、Base URL、API Key 和模型，探测模型列表并测试真实接口连接。
 - 抽取结果先进入 candidate 待审核；确认后才参与默认召回。记忆修改保留版本记录。
 - 按 workspace、story、branch、thread 管理可见范围；thread 记忆默认私有，可申请晋升共享。
 
@@ -44,6 +45,8 @@ docker compose up --build
 | `SME_LOG_FILE` | 日志文件路径 | `logs/sme.log` |
 
 未配置 LLM key 时，手动记忆和全文检索可用，自动抽取不可用。未配置 Embeddings key 时，可使用全文检索，语义召回不可用。替换向量模型时请确认其输出维度为 1024。
+
+也可以在管理台右上角打开「模型设置」。探测模型会读取供应商的 `/models` 接口；若供应商不支持模型列表，可手动填写模型 ID。连接测试会发起最小请求，Embedding 测试会检查数据库要求的 1024 维输出。配置保存在 PostgreSQL 的应用设置表中，保存后服务端立即使用；API Key 不会通过设置读取接口返回。
 
 ## MCP 接入
 
@@ -119,4 +122,3 @@ go build ./cmd/sme
 - 当前部署使用一个共享 Bearer Token，尚无用户账户或多租户身份管理。
 - 晋升会复制记忆到目标范围，并保留原线程记录供追溯。
 - 自动抽取结果需审核；人物、伏笔和秘密依赖模型及输入原文，不会补造原文没有的事实。
-

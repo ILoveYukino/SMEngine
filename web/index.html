@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Story Memory Engine</title>
   <link rel="stylesheet" href="/style.css?v=storyviews3">
-  <link rel="stylesheet" href="/workspace.css?v=storythread1">
+  <link rel="stylesheet" href="/workspace.css?v=modelsettings1">
 </head>
 <body>
   <div class="shell">
@@ -19,7 +19,7 @@
     <main>
       <header>
         <div><div class="eyebrow">STORY MEMORY ENGINE / V0.3</div><h1 id="heading">记忆工作台</h1><div id="breadcrumbs" class="crumbs">选择一个剧情线程开始</div></div>
-        <div class="header-right"><span class="secure"><i></i>作用域隔离已启用</span><button class="token-button" id="tokenButton">设置 API Token</button></div>
+        <div class="header-right"><span class="secure"><i></i>作用域隔离已启用</span><button class="secondary" id="settingsButton">模型设置</button><button class="token-button" id="tokenButton">设置 API Token</button></div>
       </header>
       <section id="pathBar" class="path-bar" aria-label="剧情路径选择">
         <label><span>故事</span><select id="storySelect"></select></label>
@@ -27,6 +27,30 @@
         <div class="path-actions"><button id="pathNewStory" class="secondary">＋ 故事</button><button id="pathNewThread" class="secondary">＋ 线程</button><select id="deleteLevel" aria-label="选择删除层级"><option value="thread">删除当前线程</option><option value="story">删除当前故事</option></select><button id="deleteEntity" class="danger-button">删除</button></div>
       </section>
       <div id="empty" class="empty"><div class="empty-mark">◎</div><h2>建立你的故事空间</h2><p>创建工作空间、故事、剧情分支和线程。线程记忆默认私有，审核通过后才会晋升共享。</p><button class="primary" id="emptyCreate">创建工作空间</button></div>
+      <section id="settingsView" class="settings-view hidden">
+        <div class="settings-heading"><div><div class="eyebrow">MODEL PROVIDERS / CONNECTIONS</div><h2>模型与向量服务</h2><p>配置记忆抽取模型和语义向量模型。设置保存在本机 PostgreSQL，保存后立即应用于服务端请求。</p></div><button class="secondary" id="settingsBack">返回工作台</button></div>
+        <form id="settingsForm">
+          <div class="settings-grid">
+            <section class="provider-card">
+              <div class="provider-title"><span class="provider-symbol">✦</span><div><h3>LLM 记忆抽取</h3><p>服务端调用 OpenAI 兼容 Chat Completions 接口</p></div></div>
+              <label>供应商<select id="llmProvider"><option value="gcli" data-base="https://gcli.ggchan.dev/v1">GCLI 代理</option><option value="deepseek" data-base="https://api.deepseek.com/v1">DeepSeek</option><option value="siliconflow" data-base="https://api.siliconflow.cn/v1">SiliconFlow</option><option value="openai" data-base="https://api.openai.com/v1">OpenAI</option><option value="custom">自定义 OpenAI 兼容</option></select></label>
+              <label>API Base URL<input id="llmBaseURL" type="url" required placeholder="https://api.example.com/v1"></label>
+              <label>API Key <span class="field-note" id="llmKeyStatus">未配置</span><input id="llmAPIKey" type="password" autocomplete="new-password" placeholder="留空则保留当前 Key"><span class="clear-key"><input id="llmClearKey" type="checkbox">移除已保存密钥</span></label>
+              <label>模型名称<input id="llmModel" list="llmModels" required placeholder="先探测模型，或手动输入 ID"><datalist id="llmModels"></datalist></label>
+              <div class="provider-actions"><button type="button" class="secondary" data-probe="llm">探测模型</button><button type="button" class="secondary" data-test="llm">测试连接</button><span class="provider-status" id="llmStatus" aria-live="polite"></span></div>
+            </section>
+            <section class="provider-card">
+              <div class="provider-title"><span class="provider-symbol embedding-symbol">∿</span><div><h3>Embedding 语义向量</h3><p>用于检索相似情节与相关人物记忆，数据库需 1024 维向量</p></div></div>
+              <label>供应商<select id="embeddingProvider"><option value="siliconflow" data-base="https://api.siliconflow.cn/v1">SiliconFlow</option><option value="openai" data-base="https://api.openai.com/v1">OpenAI</option><option value="custom">自定义兼容接口</option></select></label>
+              <label>API Base URL<input id="embeddingBaseURL" type="url" required placeholder="https://api.example.com/v1"></label>
+              <label>API Key <span class="field-note" id="embeddingKeyStatus">未配置</span><input id="embeddingAPIKey" type="password" autocomplete="new-password" placeholder="留空则保留当前 Key"><span class="clear-key"><input id="embeddingClearKey" type="checkbox">移除已保存密钥</span></label>
+              <label>Embedding 模型<input id="embeddingModel" list="embeddingModels" required placeholder="先探测模型，或手动输入 ID"><datalist id="embeddingModels"></datalist></label>
+              <div class="provider-actions"><button type="button" class="secondary" data-probe="embedding">探测模型</button><button type="button" class="secondary" data-test="embedding">测试连接</button><span class="provider-status" id="embeddingStatus" aria-live="polite"></span></div>
+            </section>
+          </div>
+          <div class="settings-footer"><span>API Key 不会回显到页面；留空保存时沿用已保存的密钥。</span><button class="primary" type="submit" id="saveSettings">保存配置</button></div>
+        </form>
+      </section>
       <section id="workspace" class="workspace hidden">
         <nav class="tabs" aria-label="故事图谱">
           <button class="tab active" data-tab="network">关系网 <span class="count" id="networkCount">0</span></button>
@@ -55,6 +79,6 @@
   <dialog id="memoryDialog"><form method="dialog" id="memoryForm"><div class="dialog-head"><div><div class="eyebrow">CAPTURE MEMORY</div><h2>记录故事记忆</h2></div><button id="closeMemory" class="close" type="button" aria-label="关闭">×</button></div><label>记忆类型<select id="memoryKind"><option value="event">历史事件</option><option value="character">人物档案</option><option value="state">人物状态</option><option value="relationship">人物关系</option><option value="world">世界观</option><option value="plot">剧情进度</option><option value="rule">创作规则</option><option value="note">通用笔记</option><option value="checkpoint">剧情检查点</option></select></label><label id="storyViewLabel" class="hidden">故事图谱分区<select id="storyView"><option value="auto">自动归类</option><option value="plot">剧情线</option><option value="foreshadow">伏笔</option><option value="secret">秘密</option></select></label><div id="relationshipFields" class="relationship-fields hidden"><label>关系起点<input id="relationFrom" placeholder="例如：沈月"></label><label>关系终点<input id="relationTo" placeholder="例如：林舟"></label><label>关系描述<input id="relationLabel" placeholder="例如：交付铜钥匙"></label></div><label>标题<input id="memoryTitle" placeholder="简短描述"></label><label>内容<textarea id="memoryContent" rows="5" required placeholder="写下需要长期保存的故事信息"></textarea></label><label>可见范围<select id="memoryScope"><option value="THREAD">当前线程（私有）</option><option value="BRANCH">当前分支（共享）</option><option value="STORY">整个故事（共享）</option><option value="WORKSPACE">整个工作空间</option></select></label><div class="dialog-actions"><button id="cancelMemory" type="button" class="secondary">取消</button><button id="saveMemory" value="default" class="primary">保存记忆</button></div></form></dialog>
   <dialog id="tokenDialog"><form method="dialog"><div class="dialog-head"><div><div class="eyebrow">CONNECTION</div><h2>API Token</h2></div><button class="close" value="cancel">×</button></div><p class="hint">Token 仅保存在此浏览器本地，用于访问 SME API。</p><label>Bearer Token<input id="tokenInput" type="password" autocomplete="off" placeholder="默认 Compose token：local-dev-token-change-me"></label><div class="dialog-actions"><button class="secondary" value="cancel">取消</button><button class="primary" id="saveToken" value="default">保存</button></div></form></dialog>
   <div id="toast" class="toast"></div>
-  <script src="/app.js?v=storythread1"></script>
+  <script src="/app.js?v=modelsettings1"></script>
 </body>
 </html>

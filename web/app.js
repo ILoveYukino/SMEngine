@@ -410,4 +410,69 @@ $('#addMemory').onclick = () => openMemory(activeTab === 'network' ? 'character'
 $('#newRelationship').onclick = openRelationship; $('#memoryKind').onchange = () => $('#relationshipFields').classList.toggle('hidden', $('#memoryKind').value !== 'relationship');
 $('#search').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadMemories, 180); }; $('#tokenButton').onclick = () => { $('#tokenInput').value = token; $('#tokenDialog').showModal(); };
 $('#saveToken').onclick = e => { e.preventDefault(); token = $('#tokenInput').value.trim(); localStorage.setItem('sme-token', token); $('#tokenDialog').close(); toast('Token 已保存'); refresh(); };
+
+function providerConfig(service) {
+  const prefix = service === 'llm' ? 'llm' : 'embedding';
+  const provider = $(`#${prefix}Provider`), selected = provider.selectedOptions[0];
+  return { provider: provider.value, base_url: $(`#${prefix}BaseURL`).value.trim(), model: $(`#${prefix}Model`).value.trim(), api_key: $(`#${prefix}APIKey`).value.trim() };
+}
+function showSettings() {
+  $('#pathBar').classList.add('hidden'); $('#empty').classList.add('hidden'); $('#workspace').classList.add('hidden'); $('#settingsView').classList.remove('hidden');
+  $('#heading').textContent = '模型设置'; $('#breadcrumbs').textContent = 'LLM 记忆抽取 · Embedding 语义向量';
+  loadSettings();
+}
+function hideSettings() {
+  $('#settingsView').classList.add('hidden'); $('#pathBar').classList.toggle('hidden', !tree.length);
+  if (current) { $('#empty').classList.add('hidden'); $('#workspace').classList.remove('hidden'); $('#heading').textContent = current.name; $('#breadcrumbs').textContent = `${current.story.name}  /  ${current.name}`; }
+  else { $('#workspace').classList.add('hidden'); $('#empty').classList.remove('hidden'); }
+}
+async function loadSettings() {
+  try {
+    const data = await api('/api/settings');
+    for (const [service, cfg] of [['llm', data.llm], ['embedding', data.embedding]]) {
+      const prefix = service === 'llm' ? 'llm' : 'embedding', select = $(`#${prefix}Provider`);
+      const known = [...select.options].some(o => o.value === cfg.provider);
+      select.value = known ? cfg.provider : 'custom';
+      $(`#${prefix}BaseURL`).value = cfg.base_url || '';
+      $(`#${prefix}Model`).value = cfg.model || '';
+      $(`#${prefix}APIKey`).value = '';
+      $(`#${prefix}ClearKey`).checked = false;
+      $(`#${prefix}KeyStatus`).textContent = cfg.key_configured ? '已配置 · 留空可保留' : '未配置';
+      const status = $(`#${prefix}Status`); status.textContent = ''; status.className = 'provider-status';
+    }
+  } catch (e) { toast(e.message); }
+}
+$('#settingsButton').onclick = showSettings;
+$('#settingsBack').onclick = hideSettings;
+for (const service of ['llm', 'embedding']) {
+  const prefix = service === 'llm' ? 'llm' : 'embedding';
+  $(`#${prefix}Provider`).onchange = e => { const base = e.currentTarget.selectedOptions[0]?.dataset.base; if (base) $(`#${prefix}BaseURL`).value = base; };
+  $(`[data-probe="${service}"]`).onclick = async e => {
+    const button = e.currentTarget, status = $(`#${prefix}Status`); button.disabled = true; status.className = 'provider-status'; status.textContent = '正在探测模型…';
+    try {
+      const result = await api('/api/settings/models', { method: 'POST', body: JSON.stringify({ service, config: providerConfig(service) }) });
+      const list = $(`#${prefix}Models`); list.innerHTML = result.models.map(id => `<option value="${esc(id)}"></option>`).join('');
+      if (result.models.length && !$(`#${prefix}Model`).value) $(`#${prefix}Model`).value = result.models[0];
+      status.className = 'provider-status success'; status.textContent = result.models.length ? `找到 ${result.models.length} 个模型，可在模型框中选择。` : '接口可用，但没有返回模型列表；可以手动填写模型 ID。';
+    } catch (err) { status.className = 'provider-status error'; status.textContent = err.message; }
+    finally { button.disabled = false; }
+  };
+  $(`[data-test="${service}"]`).onclick = async e => {
+    const button = e.currentTarget, status = $(`#${prefix}Status`); button.disabled = true; status.className = 'provider-status'; status.textContent = '正在发送最小测试请求…';
+    try {
+      const result = await api('/api/settings/test', { method: 'POST', body: JSON.stringify({ service, config: providerConfig(service) }) });
+      status.className = 'provider-status success'; status.textContent = result.message;
+    } catch (err) { status.className = 'provider-status error'; status.textContent = err.message; }
+    finally { button.disabled = false; }
+  };
+}
+$('#settingsForm').addEventListener('submit', async e => {
+  e.preventDefault(); const button = $('#saveSettings'); button.disabled = true;
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify({ llm: providerConfig('llm'), embedding: providerConfig('embedding'), clear_llm_key: $('#llmClearKey').checked, clear_embedding_key: $('#embeddingClearKey').checked }) });
+    $('#llmAPIKey').value = ''; $('#embeddingAPIKey').value = '';
+    toast('模型配置已保存并立即生效'); await loadSettings();
+  } catch (err) { toast(err.message); }
+  finally { button.disabled = false; }
+});
 refresh();
